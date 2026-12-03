@@ -10,6 +10,15 @@ import { Mp4Muxer } from './mp4-mux.js';
 const S = 0.01;
 const EYE = 1.5; // 視線高度（公尺）
 const ease = (t) => t * t * (3 - 2 * t);
+// 加減速曲線：頭尾各 k 的時間平滑加速、減速，中間等速（長距離走動不會頭尾很慢、中段衝很快）
+function ramp(u, k) {
+  if (k >= 0.5) return ease(u);
+  const v = 1 / (1 - k);
+  const up = (x) => v * (x / 2 - (k / (2 * Math.PI)) * Math.sin((Math.PI * x) / k));
+  if (u <= k) return up(u);
+  if (u >= 1 - k) return 1 - up(1 - u);
+  return v * (k / 2 + (u - k));
+}
 const lerp = (a, b, t) => a + (b - a) * t;
 
 // 點到線段距離
@@ -542,31 +551,59 @@ function walkShot(fromShot, toShot, via, pace) {
   const pts = [fromShot.pos(1)];
   for (const h of via) pts.push(v3(h.from[0], EYE, h.from[1]), v3(h.to[0], EYE, h.to[1]));
   pts.push(toShot.pos(0));
-  const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal');
+  // 去掉相距不到 20 公分的點（例如小房間從門口開始拍時，起點與門口重疊）：重複的點會讓曲線打結、在終點前倒退
+  const uniq = pts.filter((q, i) => i === 0 || i === pts.length - 1 || q.distanceTo(pts[i - 1]) > 0.2);
+  if (uniq.length > 2 && uniq.at(-1).distanceTo(uniq.at(-2)) < 0.2) uniq.splice(-2, 1);
+  if (uniq.length < 2) uniq.push(pts.at(-1).clone().add(new THREE.Vector3(0.001, 0, 0)));
+  const curve = new THREE.CatmullRomCurve3(uniq, false, 'centripetal');
   const length = curve.getLength();
-  const dur = Math.max(2.2, length / 1.15) / pace;
+  let dur = Math.max(2.2, length / 1.15) / pace;
   const look0 = fromShot.look(1), look1 = toShot.look(0);
-  const pos = (u) => curve.getPointAt(ease(u));
-  const look = (u) => {
-    const e = ease(u);
+  // 起步與停下各約 0.9 秒，中間以等速走（k 在算出轉身時間後才確定）
+  let k = Math.min(0.4, 0.9 / dur);
+  const pos = (u) => curve.getPointAt(ramp(u, k));
+  // 沿路線往前看的方向（看前方約 1.4 公尺處：經過門口轉彎時視線轉得較緩）
+  const ahead = (e) => {
     const p = curve.getPointAt(e);
-    const ahead = curve.getPointAt(Math.min(1, e + 0.5 / Math.max(1, length))).sub(p);
-    ahead.y = 0;
-    if (ahead.lengthSq() < 1e-6) ahead.copy(look1).sub(p).setY(0);
-    const fwd = levelLook(p, p.clone().add(ahead));
-    // 開頭由前一個視線轉向前方，最後轉向下一個運鏡的視線（以時間計，長路線也一樣快）
-    const k0 = Math.min(0.4, 1.1 / dur), k1 = Math.min(0.4, 1.4 / dur);
-    // 以水平角度沿最短方向轉動
-    const mix = (a, b, k) => {
-      const da = dirOf(a, p), db = dirOf(b, p);
-      const t0 = Math.atan2(da.z, da.x);
-      let dt = Math.atan2(db.z, db.x) - t0;
-      dt = Math.atan2(Math.sin(dt), Math.cos(dt));
-      const ang = t0 + dt * k;
+    const d = curve.getPointAt(Math.min(1, e + 1.4 / Math.max(1.4, length))).sub(p);
+    d.y = 0;
+    if (d.lengthSq() < 1e-6) d.copy(look1).sub(p).setY(0);
+    return d;
+  };
+  const yawOf = (v) => Math.atan2(v.z, v.x);
+  const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+  // 開頭由前一個視線轉向前方，最後轉向下一個運鏡的視線（以時間計，長路線也一樣快）
+  let k0 = Math.min(0.42, 2.0 / dur), k1 = Math.min(0.42, 2.3 / dur);
+  // 轉身角度連續：先在轉動區段的一端算出參考轉角（接近 180° 時固定往同一邊轉），
+  // 之後每個畫面只取相對參考的小幅變化，不會因為路線方向些微變化而左右翻轉
+  const p0 = curve.getPointAt(0), pEnd = curve.getPointAt(1);
+  const refTurn = (from, to, sgnRef) => {
+    let dt = wrap(to - from);
+    if (Math.abs(dt) > 2.4 && Math.sign(dt) !== sgnRef) dt += sgnRef * 2 * Math.PI;
+    return dt;
+  };
+  const sg0 = Math.sign(wrap(yawOf(ahead(ramp(k0, k))) - yawOf(dirOf(look0, p0)))) || 1;
+  const sg1 = Math.sign(wrap(yawOf(dirOf(look1, pEnd)) - yawOf(ahead(ramp(1 - k1, k))))) || 1;
+  const ref0 = refTurn(yawOf(dirOf(look0, p0)), yawOf(ahead(0)), sg0);
+  const ref1 = refTurn(yawOf(ahead(1)), yawOf(dirOf(look1, pEnd)), sg1);
+  // 轉身角度大時給更多時間（平均每秒約 45°），需要時放慢這段走動
+  const TURN = 0.8;
+  const T0 = Math.max(2.0, Math.abs(ref0) / TURN) / pace, T1 = Math.max(2.3, Math.abs(ref1) / TURN) / pace;
+  dur = Math.max(dur, (T0 + T1) / 0.84);
+  k = Math.min(0.4, 0.9 / dur);
+  k0 = Math.min(0.42, T0 / dur); k1 = Math.min(0.42, T1 / dur);
+  const look = (u) => {
+    const e = ramp(u, k);
+    const p = curve.getPointAt(e);
+    const fwd = levelLook(p, p.clone().add(ahead(e)));
+    const mix = (a, b, w, ref) => {
+      const t0 = yawOf(dirOf(a, p));
+      const dt = ref + wrap(yawOf(dirOf(b, p)) - t0 - ref);
+      const ang = t0 + dt * w;
       return levelLook(p, p.clone().add(new THREE.Vector3(Math.cos(ang), 0, Math.sin(ang))));
     };
-    if (u < k0) return mix(look0, fwd, ease(u / k0));
-    if (u > 1 - k1) return mix(fwd, look1, ease((u - 1 + k1) / k1));
+    if (u < k0) return mix(look0, fwd, ease(u / k0), ref0);
+    if (u > 1 - k1) return mix(fwd, look1, ease((u - 1 + k1) / k1), ref1);
     return fwd;
   };
   // 每扇門在走到前約 1.2 秒打開
@@ -643,6 +680,66 @@ export function planTour(P = store.project, { aspect = 16 / 9, pace = 1, steps }
   return { shots, duration: t, rooms: order.map((x) => x.room), order };
 }
 
+// 鏡頭軌跡平滑：以 60 Hz 取樣整支影片的鏡頭位置、水平角、仰角與視角，
+// 在每段連續的運鏡內（遇到淡入淡出的切換就分段）做置中的高斯平滑。
+// 置中平滑不會讓鏡頭落後；運鏡之間不再急停、急轉，速度與轉向都連續。
+const TRACK_HZ = 60;
+const SMOOTH = { pos: 0.25, yaw: 0.6, pitch: 0.5, fov: 0.4 }; // 各項的平滑程度（秒）
+
+export function bakeTrack(plan, baseFov) {
+  const { shots, duration } = plan;
+  const n = Math.max(2, Math.ceil(duration * TRACK_HZ) + 1);
+  const ch = { x: new Float64Array(n), y: new Float64Array(n), z: new Float64Array(n), yaw: new Float64Array(n), pitch: new Float64Array(n), fov: new Float64Array(n) };
+  const seg = new Int32Array(n);
+  let si = 0, segId = 0, lastYaw = null;
+  for (let k = 0; k < n; k++) {
+    const t = Math.min(duration, k / TRACK_HZ);
+    while (si < shots.length - 1 && t >= shots[si].t0 + shots[si].dur) {
+      const a = shots[si], b = shots[si + 1];
+      si++;
+      if (a.fadeOut || b.fadeIn || a.kind === 'aerial' || b.kind === 'aerial') { segId++; lastYaw = null; }
+    }
+    const s = shots[si];
+    const u = Math.min(1, Math.max(0, (t - s.t0) / s.dur));
+    const p = s.pos(u), d = s.look(u).sub(p);
+    let yaw = Math.atan2(d.x, d.z);
+    // 水平角展開成連續值，平滑時才不會在 ±180° 處跳動
+    if (lastYaw !== null) yaw = lastYaw + Math.atan2(Math.sin(yaw - lastYaw), Math.cos(yaw - lastYaw));
+    lastYaw = yaw;
+    ch.x[k] = p.x; ch.y[k] = p.y; ch.z[k] = p.z;
+    ch.yaw[k] = yaw;
+    ch.pitch[k] = Math.atan2(d.y, Math.hypot(d.x, d.z));
+    ch.fov[k] = typeof s.fov === 'function' ? s.fov(u, baseFov) : s.fov || baseFov * (s.fovMul || 1);
+    seg[k] = segId;
+  }
+  const blur = (arr, sigmaSec) => {
+    const sg = sigmaSec * TRACK_HZ, R = Math.ceil(sg * 3);
+    const w = Array.from({ length: R + 1 }, (_, i) => Math.exp(-(i * i) / (2 * sg * sg)));
+    const out = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      let sum = 0, ws = 0;
+      for (let j = Math.max(0, i - R); j <= Math.min(n - 1, i + R); j++) {
+        if (seg[j] !== seg[i]) continue;
+        const wt = w[Math.abs(j - i)];
+        sum += arr[j] * wt; ws += wt;
+      }
+      out[i] = sum / ws;
+    }
+    return out;
+  };
+  const sm = { x: blur(ch.x, SMOOTH.pos), y: blur(ch.y, SMOOTH.pos), z: blur(ch.z, SMOOTH.pos), yaw: blur(ch.yaw, SMOOTH.yaw), pitch: blur(ch.pitch, SMOOTH.pitch), fov: blur(ch.fov, SMOOTH.fov) };
+  // 取得時間 t 的鏡頭（相鄰取樣之間線性內插；跨段時不內插）
+  return (t) => {
+    const f = Math.min(n - 1, Math.max(0, t * TRACK_HZ));
+    const i = Math.floor(f), j = Math.min(n - 1, i + 1), a = seg[i] === seg[j] ? f - i : 0;
+    const L = (c) => c[i] + (c[j] - c[i]) * a;
+    const pos = new THREE.Vector3(L(sm.x), L(sm.y), L(sm.z));
+    const yaw = L(sm.yaw), pitch = L(sm.pitch);
+    const look = pos.clone().add(new THREE.Vector3(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)).multiplyScalar(3));
+    return { pos, look, fov: L(sm.fov) };
+  };
+}
+
 // 依寬度換行（中文逐字、英文以空白斷開），超過行數以「…」結尾
 function wrapLines(ctx, text, maxW, maxLines) {
   const tokens = String(text).match(/[A-Za-z0-9.,'-]+\s*|\s+|./gu) || [];
@@ -702,6 +799,9 @@ export class TourPlayer {
     this.onProgress = onProgress;
     this.onDone = onDone;
     this.plan = planTour(store.project, { aspect: width / height, pace, steps });
+    // 直式畫面左右較窄，室內鏡頭用較廣的視角
+    this.baseFov = width < height ? 84 : width === height ? 74 : 68;
+    this.track = this.plan ? bakeTrack(this.plan, this.baseFov) : null;
     this.canvas = document.createElement('canvas');
     this.canvas.width = width; this.canvas.height = height;
     this.ctx = this.canvas.getContext('2d');
@@ -791,11 +891,11 @@ export class TourPlayer {
     }
     if (v.needsSync) { v.needsSync = false; v.sync(); }
     v.animateDoors(dt);
-    // 直式畫面左右較窄，室內鏡頭用較廣的視角
-    const baseFov = this.W < this.H ? 84 : this.W === this.H ? 74 : 68;
-    const fov = typeof s.fov === 'function' ? s.fov(u, baseFov) : s.fov || baseFov * (s.fovMul || 1);
+    // 鏡頭取自平滑後的軌跡
+    const cam = this.track(t);
+    const fov = cam.fov;
     if (Math.abs(v.camera.fov - fov) > 1e-4 || v.camera.aspect !== this.W / this.H) { v.camera.fov = fov; v.camera.aspect = this.W / this.H; v.camera.updateProjectionMatrix(); }
-    const p = s.pos(u), l = s.look(u);
+    const p = cam.pos, l = cam.look;
     v.camera.position.copy(p);
     v.camera.lookAt(l);
     v.camera.updateMatrixWorld();
